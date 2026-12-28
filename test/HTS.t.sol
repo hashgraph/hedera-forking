@@ -294,6 +294,106 @@ contract HTSTest is Test, TestSetup {
         IHederaTokenService(HTS_ADDRESS).mintToken(token, amount, metadata);
     }
 
+    function _createNFTWithSupplyKey(bool withSupplyKey) private returns (address tokenAddress, address treasury) {
+        treasury = makeAddr("NFT treasury");
+        IHederaTokenService.HederaToken memory token;
+        token.name = "NFT name";
+        token.symbol = "NFT symbol";
+        token.treasury = treasury;
+        if (withSupplyKey) {
+            token.tokenKeys = new IHederaTokenService.TokenKey[](1);
+            token.tokenKeys[0].keyType = 0x10; // Supply key
+            token.tokenKeys[0].key.ECDSA_secp256k1 = hex"0242b7c3beea2af6dfcc874c41d1332463407e283f602ce8ef2cbe324823561b6f";
+        }
+        int64 responseCode;
+        (responseCode, tokenAddress) = IHederaTokenService(HTS_ADDRESS).createNonFungibleToken{value: 1000}(token);
+        assertEq(responseCode, HederaResponseCodes.SUCCESS);
+    }
+
+    function test_mintToken_should_mint_NFTs_with_amount_zero_and_metadata() external {
+        (address token, address treasury) = _createNFTWithSupplyKey(true);
+        bytes[] memory metadata = new bytes[](2);
+        metadata[0] = bytes("ipfs://first");
+        metadata[1] = bytes("ipfs://second");
+
+        (int64 responseCode, int64 newTotalSupply, int64[] memory serialNumbers)
+            = IHederaTokenService(HTS_ADDRESS).mintToken(token, 0, metadata);
+        assertEq(responseCode, HederaResponseCodes.SUCCESS);
+        assertEq(newTotalSupply, 2);
+        assertEq(serialNumbers.length, 2);
+        assertEq(serialNumbers[0], 1);
+        assertEq(serialNumbers[1], 2);
+        assertEq(IERC721(token).totalSupply(), 2);
+        assertEq(IERC721(token).balanceOf(treasury), 2);
+        assertEq(IERC721(token).ownerOf(1), treasury);
+        assertEq(IERC721(token).ownerOf(2), treasury);
+        assertEq(IERC721(token).tokenURI(1), "ipfs://first");
+        assertEq(IERC721(token).tokenURI(2), "ipfs://second");
+
+        // Serial numbers continue from where the previous mint left off.
+        metadata = new bytes[](1);
+        metadata[0] = bytes("ipfs://third");
+        (responseCode, newTotalSupply, serialNumbers) = IHederaTokenService(HTS_ADDRESS).mintToken(token, 0, metadata);
+        assertEq(responseCode, HederaResponseCodes.SUCCESS);
+        assertEq(newTotalSupply, 3);
+        assertEq(serialNumbers.length, 1);
+        assertEq(serialNumbers[0], 3);
+        assertEq(IERC721(token).ownerOf(3), treasury);
+        assertEq(IERC721(token).tokenURI(3), "ipfs://third");
+        assertEq(IERC721(token).tokenURI(1), "ipfs://first");
+    }
+
+    function test_mintToken_should_mint_NFT_with_long_metadata() external {
+        (address token, address treasury) = _createNFTWithSupplyKey(true);
+        bytes[] memory metadata = new bytes[](1);
+        metadata[0] = bytes("https://example.com/a/metadata/uri/longer/than/thirty-one/bytes.json");
+
+        (, , int64[] memory serialNumbers) = IHederaTokenService(HTS_ADDRESS).mintToken(token, 0, metadata);
+        assertEq(serialNumbers.length, 1);
+        assertEq(IERC721(token).ownerOf(uint256(uint64(serialNumbers[0]))), treasury);
+        assertEq(IERC721(token).tokenURI(uint256(uint64(serialNumbers[0]))), string(metadata[0]));
+    }
+
+    function test_mintToken_should_revert_when_minting_NFT_with_nonzero_amount() external {
+        (address token, ) = _createNFTWithSupplyKey(true);
+        bytes[] memory metadata = new bytes[](1);
+        metadata[0] = bytes("ipfs://first");
+
+        vm.expectRevert(bytes("mintToken: amount must be 0 for NFT"));
+        IHederaTokenService(HTS_ADDRESS).mintToken(token, 1, metadata);
+    }
+
+    function test_mintToken_should_revert_when_minting_NFT_without_metadata() external {
+        (address token, ) = _createNFTWithSupplyKey(true);
+
+        vm.expectRevert(bytes("mintToken: invalid amount"));
+        IHederaTokenService(HTS_ADDRESS).mintToken(token, 0, new bytes[](0));
+    }
+
+    function test_mintToken_should_return_no_supply_key_when_minting_NFT_without_supply_key() external {
+        (address token, ) = _createNFTWithSupplyKey(false);
+        bytes[] memory metadata = new bytes[](1);
+        metadata[0] = bytes("ipfs://first");
+
+        (int64 responseCode, , int64[] memory serialNumbers) = IHederaTokenService(HTS_ADDRESS).mintToken(token, 0, metadata);
+        assertEq(responseCode, HederaResponseCodes.TOKEN_HAS_NO_SUPPLY_KEY);
+        assertEq(serialNumbers.length, 0);
+        assertEq(IERC721(token).totalSupply(), 0);
+    }
+
+    function test_mintToken_should_still_mint_fungible_tokens_when_metadata_is_ignored() external {
+        address token = USDC;
+        address treasury = USDC_TREASURY;
+        uint256 initialBalance = IERC20(token).balanceOf(treasury);
+        bytes[] memory metadata = new bytes[](1);
+        metadata[0] = bytes("ignored");
+
+        (int64 responseCode, , int64[] memory serialNumbers) = IHederaTokenService(HTS_ADDRESS).mintToken(token, 1000, metadata);
+        assertEq(responseCode, HederaResponseCodes.SUCCESS);
+        assertEq(serialNumbers.length, 0);
+        assertEq(IERC20(token).balanceOf(treasury), initialBalance + 1000);
+    }
+
     function test_burnToken_should_succeed_with_valid_input() external {
         address token = USDC;
         address treasury = USDC_TREASURY;
