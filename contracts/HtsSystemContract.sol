@@ -38,6 +38,11 @@ library IERC721Events {
 
 contract HtsSystemContract is IHederaTokenService {
 
+    /// @dev Wraps a `string` so it can be written at an arbitrary storage slot.
+    struct TokenUri {
+        string value;
+    }
+
     /**
      * The slot's value contains the next token ID to use when a token is being created.
      *
@@ -88,21 +93,23 @@ contract HtsSystemContract is IHederaTokenService {
         return bytes32(abi.encodePacked(selector, pad, account));
     }
 
-    function mintToken(address token, int64 amount, bytes[] memory) htsCall external override returns (
+    function mintToken(address token, int64 amount, bytes[] memory metadata) htsCall external override returns (
         int64 responseCode,
         int64 newTotalSupply,
         int64[] memory serialNumbers
     ) {
-        return _mintToken(token, amount, true);
+        return _mintToken(token, amount, metadata, true);
     }
 
-    function _mintToken(address token, int64 amount, bool checkSupplyKey) private returns (
+    function _mintToken(address token, int64 amount, bytes[] memory metadata, bool checkSupplyKey) private returns (
         int64 responseCode,
         int64 newTotalSupply,
         int64[] memory serialNumbers
     ) {
         require(token != address(0), "mintToken: invalid token");
-        require(amount > 0, "mintToken: invalid amount");
+        // Fungible tokens are minted with a positive `amount`.
+        // NFTs are minted with an `amount` of zero and one `metadata` entry per serial number.
+        require(amount > 0 || (amount == 0 && metadata.length > 0), "mintToken: invalid amount");
 
         (int64 tokenInfoResponseCode, TokenInfo memory tokenInfo) = IHederaTokenService(token).getTokenInfo(token);
         if (checkSupplyKey && !KeyLib.keyExists(0x10, tokenInfo)) { // 0x10 - supply key
@@ -113,11 +120,21 @@ contract HtsSystemContract is IHederaTokenService {
         address treasuryAccount = tokenInfo.token.treasury;
         require(treasuryAccount != address(0), "mintToken: invalid account");
 
-        HtsSystemContract(token)._update(address(0), treasuryAccount, uint256(uint64(amount)));
+        (int64 tokenTypeResponseCode, int32 tokenType_) = IHederaTokenService(token).getTokenType(token);
+        require(tokenTypeResponseCode == HederaResponseCodes.SUCCESS, "mintToken: failed to get token type");
+
+        if (tokenType_ == 1) { // NON_FUNGIBLE_UNIQUE
+            require(amount == 0, "mintToken: amount must be 0 for NFT");
+            serialNumbers = HtsSystemContract(token).__mintNFTs(treasuryAccount, metadata);
+            newTotalSupply = int64(uint64(IERC721(token).totalSupply()));
+        } else {
+            require(amount > 0, "mintToken: invalid amount");
+            HtsSystemContract(token)._update(address(0), treasuryAccount, uint256(uint64(amount)));
+            newTotalSupply = int64(uint64(IERC20(token).totalSupply()));
+            serialNumbers = new int64[](0);
+        }
 
         responseCode = HederaResponseCodes.SUCCESS;
-        newTotalSupply = int64(uint64(IERC20(token).totalSupply()));
-        serialNumbers = new int64[](0);
         require(newTotalSupply >= 0, "mintToken: invalid total supply");
     }
 
@@ -238,7 +255,7 @@ contract HtsSystemContract is IHederaTokenService {
         HtsSystemContract(tokenAddress).__setTokenInfo(tokenType_, tokenInfo, decimals_);
 
         if (initialTotalSupply > 0) {
-            _mintToken(tokenAddress, initialTotalSupply, false);
+            _mintToken(tokenAddress, initialTotalSupply, new bytes[](0), false);
         }
 
         responseCode = HederaResponseCodes.SUCCESS;
@@ -651,6 +668,10 @@ contract HtsSystemContract is IHederaTokenService {
                 _setApprovalForAll(from, to, approved);
                 return abi.encode(true);
             }
+            if (selector == this.__mintNFTs.selector) {
+                (address to, bytes[] memory metadata) = abi.decode(msg.data[28:], (address, bytes[]));
+                return abi.encode(__mintNFTs(to, metadata));
+            }
             if (selector == this._update.selector) {
                 require(msg.data.length >= 124, "update: Not enough calldata");
                 address from = address(bytes20(msg.data[40:60]));
@@ -991,6 +1012,34 @@ contract HtsSystemContract is IHederaTokenService {
         // Set the new owner
         assembly { sstore(slot, to) }
         emit IERC721Events.Transfer(from, to, serialId);
+    }
+
+    /**
+     * @dev Mints one NFT per `metadata` entry to `to`, and returns the new serial numbers.
+     * Runs in the token's storage space, reached through `redirectForToken` from `HTS`.
+     *
+     * Serial numbers start after `totalSupply` and skip any serial that already has an owner.
+     * Serial numbers of burned NFTs are not tracked, so they can be handed out again.
+     */
+    function __mintNFTs(address to, bytes[] memory metadata) public returns (int64[] memory serialNumbers) {
+        require(address(this) != HTS_ADDRESS, "__mintNFTs: delegated call only");
+        serialNumbers = new int64[](metadata.length);
+        uint256 serialId = uint256(uint64(_tokenInfo.totalSupply));
+        for (uint256 i = 0; i < metadata.length; i++) {
+            do { serialId++; } while (__ownerOf(serialId) != address(0));
+
+            bytes32 ownerSlot = _ownerOfSlot(uint32(serialId));
+            assembly { sstore(ownerSlot, to) }
+
+            bytes32 uriSlot = _tokenUriSlot(uint32(serialId));
+            // A `string` cannot be assigned through a bare storage pointer, so wrap it in a struct.
+            TokenUri storage uri;
+            assembly { uri.slot := uriSlot }
+            uri.value = string(metadata[i]);
+
+            serialNumbers[i] = int64(uint64(serialId));
+        }
+        _update(address(0), to, metadata.length);
     }
 
     function _update(address from, address to, uint256 amount) public {
